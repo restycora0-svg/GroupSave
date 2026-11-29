@@ -82,16 +82,8 @@ function del(name, id) {
 }
 
 /* ---------------------------
-   CYCLE MANAGEMENT
+   DATE HELPERS
 ---------------------------- */
-
-function cycleLength(g) {
-  if (g.cyclePeriod === "monthly") return 30;
-  if (g.cyclePeriod === "custom") {
-    return Math.max(1, Number(g.customCycleDays) || 7);
-  }
-  return 7;
-}
 
 function dateFromISO(value) {
   return new Date(value + "T12:00:00");
@@ -104,6 +96,17 @@ function addDays(dateString, days) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
+function validDate(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value || "")) {
+    return false;
+  }
+
+  const d = dateFromISO(value);
+
+  return !Number.isNaN(d.getTime()) &&
+    d.toISOString().slice(0, 10) === value;
+}
+
 function formatShortDate(dateString) {
   if (!dateString) return "Unknown date";
 
@@ -114,20 +117,40 @@ function formatShortDate(dateString) {
   });
 }
 
-function cyclePeriodText(g) {
-  if (g.cyclePeriod === "monthly") return "30 days";
-  if (g.cyclePeriod === "custom") return `${cycleLength(g)} days`;
-  return "7 days";
+function dateLabel(date) {
+  return dateFromISO(date).toLocaleDateString(undefined, {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    year: "numeric"
+  });
 }
+
+/* ---------------------------
+   CYCLE MANAGEMENT
+---------------------------- */
 
 function ensureActiveCycle(g) {
   if (!g.activeCycleId) {
     g.activeCycleId = uid();
-    g.cycleStartedAt = today();
   }
 
   if (!g.cycleStartedAt) {
     g.cycleStartedAt = today();
+  }
+
+  // Preserve compatibility with older groups.
+  // Older groups receive an end date based on their previous settings.
+  if (!g.cycleEndsAt) {
+    let days = 7;
+
+    if (g.cyclePeriod === "monthly") {
+      days = 30;
+    } else if (g.cyclePeriod === "custom") {
+      days = Math.max(1, Number(g.customCycleDays) || 7);
+    }
+
+    g.cycleEndsAt = addDays(g.cycleStartedAt, days);
   }
 
   if (!Array.isArray(g.cycleHistory)) {
@@ -135,6 +158,17 @@ function ensureActiveCycle(g) {
   }
 
   return g;
+}
+
+function getCycleEndDate(g) {
+  return g.cycleEndsAt || addDays(g.cycleStartedAt, 7);
+}
+
+function getCycleRemainingDays(g) {
+  const end = dateFromISO(getCycleEndDate(g));
+  const now = dateFromISO(today());
+
+  return Math.ceil((end - now) / 86400000);
 }
 
 async function initialiseGroupCycle(id) {
@@ -146,6 +180,7 @@ async function initialiseGroupCycle(id) {
   const needsSave =
     !g.activeCycleId ||
     !g.cycleStartedAt ||
+    !g.cycleEndsAt ||
     !Array.isArray(g.cycleHistory);
 
   ensureActiveCycle(g);
@@ -155,7 +190,7 @@ async function initialiseGroupCycle(id) {
   }
 
   // Assign older payments to the first active cycle.
-  // This preserves existing records during the upgrade.
+  // Existing payment records are preserved.
   const payments = (await all("payments"))
     .filter(p => p.groupId === id && !p.cycleId);
 
@@ -165,17 +200,6 @@ async function initialiseGroupCycle(id) {
   }
 
   return g;
-}
-
-function getCycleEndDate(g) {
-  return addDays(g.cycleStartedAt, cycleLength(g));
-}
-
-function getCycleRemainingDays(g) {
-  const end = dateFromISO(getCycleEndDate(g));
-  const now = dateFromISO(today());
-
-  return Math.ceil((end - now) / 86400000);
 }
 
 async function completeCycle() {
@@ -209,12 +233,38 @@ async function completeCycle() {
     return;
   }
 
+  const nextStart = prompt(
+    "Enter the next cycle start date (YYYY-MM-DD):",
+    today()
+  );
+
+  if (nextStart === null) return;
+
+  if (!validDate(nextStart)) {
+    alert("Enter a valid start date in YYYY-MM-DD format.");
+    return;
+  }
+
+  const nextEnd = prompt(
+    "Enter the next cycle end date (YYYY-MM-DD):",
+    addDays(nextStart, 7)
+  );
+
+  if (nextEnd === null) return;
+
+  if (!validDate(nextEnd) || nextEnd <= nextStart) {
+    alert("Enter a valid end date after the start date.");
+    return;
+  }
+
   const confirmed = confirm(
     `Complete this savings cycle?\n\n` +
     `Group: ${g.name}\n` +
+    `Current cycle: ${formatShortDate(g.cycleStartedAt)} - ${formatShortDate(getCycleEndDate(g))}\n` +
     `Total collected: ${money(total, g.currency)}\n` +
     `Recipient: ${recipient.trim()}\n\n` +
-    `The old payment records will remain in history. A new cycle will start with zero savings.`
+    `Next cycle: ${formatShortDate(nextStart)} - ${formatShortDate(nextEnd)}\n\n` +
+    `Old payment records will remain in history.`
   );
 
   if (!confirmed) return;
@@ -227,6 +277,7 @@ async function completeCycle() {
   const cycleRecord = {
     id: g.activeCycleId,
     startedAt: g.cycleStartedAt,
+    endedAt: getCycleEndDate(g),
     completedAt,
     completedDate: today(),
     total,
@@ -242,13 +293,14 @@ async function completeCycle() {
 
   g.cycleHistory.unshift(cycleRecord);
 
-  // Start a new cycle without deleting previous payment records.
+  // Start a fresh cycle without deleting old payments.
   g.activeCycleId = uid();
-  g.cycleStartedAt = today();
+  g.cycleStartedAt = nextStart;
+  g.cycleEndsAt = nextEnd;
 
   await put("groups", g);
 
-  selectedDate = today();
+  selectedDate = nextStart;
 
   await renderGroup();
   await renderHome();
@@ -257,7 +309,7 @@ async function completeCycle() {
     `Cycle completed successfully.\n\n` +
     `Recipient: ${recipient.trim()}\n` +
     `Amount: ${money(total, g.currency)}\n\n` +
-    `A new cycle has started.`
+    `The next cycle has been created.`
   );
 }
 
@@ -275,6 +327,7 @@ async function showCycleHistory() {
         <div class="cycle-history-item">
           <strong>Completed cycle ${history.length - index}</strong>
           <p>Started: ${esc(formatShortDate(c.startedAt))}</p>
+          <p>Ended: ${esc(formatShortDate(c.endedAt || c.completedDate))}</p>
           <p>Completed: ${esc(formatShortDate(c.completedDate))}</p>
           <p>Amount collected: <strong>${esc(money(c.total, c.currency || g.currency))}</strong></p>
           <p>Recipient: ${esc(c.recipient || "Not recorded")}</p>
@@ -303,15 +356,6 @@ async function groupData(id = currentGroupId) {
     members: members.filter(x => x.groupId === id && !x.archived),
     payments: payments.filter(x => x.groupId === id)
   };
-}
-
-function dateLabel(date) {
-  return dateFromISO(date).toLocaleDateString(undefined, {
-    weekday: "long",
-    day: "numeric",
-    month: "long",
-    year: "numeric"
-  });
 }
 
 function shiftDate(days) {
@@ -471,7 +515,7 @@ async function renderGroup() {
 
   if (remaining > 0) {
     $("cycleStatus").textContent =
-      `${remaining} day${remaining === 1 ? "" : "s"} remaining · ${cyclePeriodText(g)}`;
+      `${remaining} day${remaining === 1 ? "" : "s"} remaining`;
   } else if (remaining === 0) {
     $("cycleStatus").textContent =
       "Cycle ends today · Ready to complete";
@@ -631,11 +675,11 @@ function showGroupDialog(g = null) {
   $("defaultAmount").value = g?.defaultAmount ?? "";
   $("currency").value = g?.currency || "UGX";
 
-  $("cyclePeriod").value = g?.cyclePeriod || "weekly";
-  $("customCycleDays").value = g?.customCycleDays || 7;
+  const start = g?.cycleStartedAt || today();
 
-  $("customCycleDaysWrap").hidden =
-    $("cyclePeriod").value !== "custom";
+  $("cycleStartDate").value = start;
+  $("cycleEndDate").value =
+    g?.cycleEndsAt || addDays(start, 7);
 
   $("groupDialog").showModal();
 }
@@ -647,11 +691,6 @@ $("editGroupBtn").onclick = async () => {
   showGroupDialog(g);
 };
 
-$("cyclePeriod").onchange = () => {
-  $("customCycleDaysWrap").hidden =
-    $("cyclePeriod").value !== "custom";
-};
-
 $("groupForm").onsubmit = async e => {
   e.preventDefault();
 
@@ -660,16 +699,15 @@ $("groupForm").onsubmit = async e => {
 
   if (!name || !Number.isFinite(amount) || amount < 0) return;
 
-  const cyclePeriod = $("cyclePeriod").value;
-  const customCycleDays = Number($("customCycleDays").value);
+  const cycleStartedAt = $("cycleStartDate").value;
+  const cycleEndsAt = $("cycleEndDate").value;
 
   if (
-    cyclePeriod === "custom" &&
-    (!Number.isInteger(customCycleDays) ||
-      customCycleDays < 1 ||
-      customCycleDays > 365)
+    !validDate(cycleStartedAt) ||
+    !validDate(cycleEndsAt) ||
+    cycleEndsAt <= cycleStartedAt
   ) {
-    alert("Enter a cycle length between 1 and 365 days.");
+    alert("Choose valid cycle dates. The end date must be after the start date.");
     return;
   }
 
@@ -688,9 +726,8 @@ $("groupForm").onsubmit = async e => {
     frequency: $("frequency").value,
     defaultAmount: amount,
     currency: $("currency").value,
-    cyclePeriod,
-    customCycleDays:
-      cyclePeriod === "custom" ? customCycleDays : 7,
+    cycleStartedAt,
+    cycleEndsAt,
     createdAt: old?.createdAt || new Date().toISOString()
   };
 
