@@ -140,21 +140,22 @@
       </label>
 
       <div class="form-divider"></div>
-      <h3 class="form-subheading">Savings cycle settings</h3>
+
+      <h3 class="form-subheading">Savings cycle dates</h3>
 
       <label>
-        Cycle length
-        <select id="cyclePeriod">
-          <option value="weekly">Every 7 days</option>
-          <option value="monthly">Every 30 days</option>
-          <option value="custom">Custom number of days</option>
-        </select>
+        Cycle start date
+        <input id="cycleStartDate" type="date" required>
       </label>
 
-      <label id="customCycleDaysWrap" hidden>
-        Number of days
-        <input id="customCycleDays" type="number" min="1" max="365" step="1" value="7">
+      <label>
+        Cycle end date
+        <input id="cycleEndDate" type="date" required>
       </label>
+
+      <p class="footnote">
+        Choose the exact dates for this savings cycle. The end date must be after the start date.
+      </p>
 
       <label>
         Currency
