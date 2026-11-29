@@ -1,4 +1,3 @@
-
 const DB_NAME = "groupsave-local";
 const DB_VERSION = 1;
 
@@ -12,7 +11,7 @@ const $ = id => document.getElementById(id);
 
 function today() {
   const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
 const uid = () => crypto.randomUUID
@@ -23,23 +22,32 @@ const money = (n, c = "UGX") =>
   `${c} ${Number(n || 0).toLocaleString("en-US")}`;
 
 function esc(s) {
-  return String(s).replace(/[&<>"']/g, c => ({
-    "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"
+  return String(s ?? "").replace(/[&<>"']/g, c => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
   }[c]));
 }
 
 function openDB() {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
+
     req.onupgradeneeded = () => {
       const d = req.result;
+
       if (!d.objectStoreNames.contains("groups"))
-        d.createObjectStore("groups", {keyPath:"id"});
+        d.createObjectStore("groups", { keyPath: "id" });
+
       if (!d.objectStoreNames.contains("members"))
-        d.createObjectStore("members", {keyPath:"id"});
+        d.createObjectStore("members", { keyPath: "id" });
+
       if (!d.objectStoreNames.contains("payments"))
-        d.createObjectStore("payments", {keyPath:"id"});
+        d.createObjectStore("payments", { keyPath: "id" });
     };
+
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
@@ -73,10 +81,223 @@ function del(name, id) {
   });
 }
 
+/* ---------------------------
+   CYCLE MANAGEMENT
+---------------------------- */
+
+function cycleLength(g) {
+  if (g.cyclePeriod === "monthly") return 30;
+  if (g.cyclePeriod === "custom") {
+    return Math.max(1, Number(g.customCycleDays) || 7);
+  }
+  return 7;
+}
+
+function dateFromISO(value) {
+  return new Date(value + "T12:00:00");
+}
+
+function addDays(dateString, days) {
+  const d = dateFromISO(dateString);
+  d.setDate(d.getDate() + days);
+
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function formatShortDate(dateString) {
+  if (!dateString) return "Unknown date";
+
+  return dateFromISO(dateString).toLocaleDateString(undefined, {
+    day: "numeric",
+    month: "short",
+    year: "numeric"
+  });
+}
+
+function cyclePeriodText(g) {
+  if (g.cyclePeriod === "monthly") return "30 days";
+  if (g.cyclePeriod === "custom") return `${cycleLength(g)} days`;
+  return "7 days";
+}
+
+function ensureActiveCycle(g) {
+  if (!g.activeCycleId) {
+    g.activeCycleId = uid();
+    g.cycleStartedAt = today();
+  }
+
+  if (!g.cycleStartedAt) {
+    g.cycleStartedAt = today();
+  }
+
+  if (!Array.isArray(g.cycleHistory)) {
+    g.cycleHistory = [];
+  }
+
+  return g;
+}
+
+async function initialiseGroupCycle(id) {
+  const groups = await all("groups");
+  const g = groups.find(x => x.id === id);
+
+  if (!g) return null;
+
+  const needsSave =
+    !g.activeCycleId ||
+    !g.cycleStartedAt ||
+    !Array.isArray(g.cycleHistory);
+
+  ensureActiveCycle(g);
+
+  if (needsSave) {
+    await put("groups", g);
+  }
+
+  // Assign older payments to the first active cycle.
+  // This preserves existing records during the upgrade.
+  const payments = (await all("payments"))
+    .filter(p => p.groupId === id && !p.cycleId);
+
+  for (const p of payments) {
+    p.cycleId = g.activeCycleId;
+    await put("payments", p);
+  }
+
+  return g;
+}
+
+function getCycleEndDate(g) {
+  return addDays(g.cycleStartedAt, cycleLength(g));
+}
+
+function getCycleRemainingDays(g) {
+  const end = dateFromISO(getCycleEndDate(g));
+  const now = dateFromISO(today());
+
+  return Math.ceil((end - now) / 86400000);
+}
+
+async function completeCycle() {
+  if (!currentGroupId) return;
+
+  const { g, payments } = await groupData();
+
+  if (!g) return;
+
+  const activePayments = payments.filter(
+    p => p.cycleId === g.activeCycleId
+  );
+
+  const total = activePayments.reduce(
+    (sum, p) => sum + Number(p.amount || 0), 0
+  );
+
+  if (!activePayments.length || total <= 0) {
+    alert("There are no contributions in this cycle to complete.");
+    return;
+  }
+
+  const recipient = prompt(
+    "Enter the name of the person receiving this cycle's savings:"
+  );
+
+  if (recipient === null) return;
+
+  if (!recipient.trim()) {
+    alert("Please enter the recipient's name.");
+    return;
+  }
+
+  const confirmed = confirm(
+    `Complete this savings cycle?\n\n` +
+    `Group: ${g.name}\n` +
+    `Total collected: ${money(total, g.currency)}\n` +
+    `Recipient: ${recipient.trim()}\n\n` +
+    `The old payment records will remain in history. A new cycle will start with zero savings.`
+  );
+
+  if (!confirmed) return;
+
+  const members = (await all("members"))
+    .filter(m => m.groupId === g.id && !m.archived);
+
+  const completedAt = new Date().toISOString();
+
+  const cycleRecord = {
+    id: g.activeCycleId,
+    startedAt: g.cycleStartedAt,
+    completedAt,
+    completedDate: today(),
+    total,
+    currency: g.currency,
+    recipient: recipient.trim(),
+    paymentCount: activePayments.length,
+    memberCount: members.length
+  };
+
+  g.cycleHistory = Array.isArray(g.cycleHistory)
+    ? g.cycleHistory
+    : [];
+
+  g.cycleHistory.unshift(cycleRecord);
+
+  // Start a new cycle without deleting previous payment records.
+  g.activeCycleId = uid();
+  g.cycleStartedAt = today();
+
+  await put("groups", g);
+
+  selectedDate = today();
+
+  await renderGroup();
+  await renderHome();
+
+  alert(
+    `Cycle completed successfully.\n\n` +
+    `Recipient: ${recipient.trim()}\n` +
+    `Amount: ${money(total, g.currency)}\n\n` +
+    `A new cycle has started.`
+  );
+}
+
+async function showCycleHistory() {
+  const { g } = await groupData();
+
+  if (!g) return;
+
+  const history = Array.isArray(g.cycleHistory)
+    ? g.cycleHistory
+    : [];
+
+  $("cycleHistoryContent").innerHTML = history.length
+    ? history.map((c, index) => `
+        <div class="cycle-history-item">
+          <strong>Completed cycle ${history.length - index}</strong>
+          <p>Started: ${esc(formatShortDate(c.startedAt))}</p>
+          <p>Completed: ${esc(formatShortDate(c.completedDate))}</p>
+          <p>Amount collected: <strong>${esc(money(c.total, c.currency || g.currency))}</strong></p>
+          <p>Recipient: ${esc(c.recipient || "Not recorded")}</p>
+          <p>Payments recorded: ${Number(c.paymentCount || 0)}</p>
+          <p>Members: ${Number(c.memberCount || 0)}</p>
+        </div>
+      `).join("")
+    : '<div class="empty">No completed cycles yet.</div>';
+
+  $("cycleHistoryDialog").showModal();
+}
+
+/* ---------------------------
+   GROUP DATA
+---------------------------- */
+
 async function groupData(id = currentGroupId) {
   const [groups, members, payments] = await Promise.all([
-    all("groups"), all("members"), all("payments")
+    all("groups"),
+    all("members"),
+    all("payments")
   ]);
+
   return {
     g: groups.find(x => x.id === id),
     members: members.filter(x => x.groupId === id && !x.archived),
@@ -85,26 +306,37 @@ async function groupData(id = currentGroupId) {
 }
 
 function dateLabel(date) {
-  return new Date(date + "T12:00:00").toLocaleDateString(undefined, {
-    weekday:"long", day:"numeric", month:"long", year:"numeric"
+  return dateFromISO(date).toLocaleDateString(undefined, {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    year: "numeric"
   });
 }
 
 function shiftDate(days) {
-  const d = new Date(selectedDate + "T12:00:00");
+  const d = dateFromISO(selectedDate);
   d.setDate(d.getDate() + days);
-  selectedDate = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+
+  selectedDate =
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
   renderGroup();
 }
 
 function addDatePicker() {
   let picker = $("selectedContributionDate");
+
   if (!picker) {
     picker = document.createElement("input");
     picker.type = "date";
     picker.id = "selectedContributionDate";
-    picker.style.cssText = "width:100%;margin:0 0 12px;padding:13px;border:1px solid #dbe4dd;border-radius:12px;background:white;font:inherit;";
+
+    picker.style.cssText =
+      "width:100%;margin:0 0 12px;padding:13px;border:1px solid #dbe4dd;border-radius:12px;background:white;font:inherit;";
+
     $("periodLabel").parentElement.insertAdjacentElement("afterend", picker);
+
     picker.onchange = () => {
       if (picker.value) {
         selectedDate = picker.value;
@@ -112,17 +344,21 @@ function addDatePicker() {
       }
     };
   }
+
   picker.value = selectedDate;
 }
 
+/* ---------------------------
+   HOME SCREEN
+---------------------------- */
+
 async function renderHome() {
   const [groups, payments] = await Promise.all([
-    all("groups"), all("payments")
+    all("groups"),
+    all("payments")
   ]);
 
-  $("grandTotal").textContent = money(
-    payments.reduce((a,p) => a + Number(p.amount || 0), 0)
-  );
+  let grandTotal = 0;
 
   $("groupCount").textContent =
     `${groups.length} savings group${groups.length === 1 ? "" : "s"}`;
@@ -130,62 +366,128 @@ async function renderHome() {
   $("groupsList").innerHTML = "";
 
   if (!groups.length) {
+    $("grandTotal").textContent = money(0);
+
     $("groupsList").innerHTML =
       '<div class="empty">No groups yet. Create your first savings group.</div>';
+
     return;
   }
 
   for (const g of groups) {
-    const total = payments
-      .filter(p => p.groupId === g.id)
-      .reduce((a,p) => a + Number(p.amount || 0), 0);
+    const activePayments = payments.filter(
+      p => p.groupId === g.id &&
+        (!g.activeCycleId || p.cycleId === g.activeCycleId)
+    );
+
+    const total = activePayments.reduce(
+      (sum, p) => sum + Number(p.amount || 0), 0
+    );
+
+    grandTotal += total;
 
     const el = document.createElement("div");
     el.className = "group-card";
+
     el.innerHTML = `
       <div>
         <h3>${esc(g.name)}</h3>
-        <p>${g.frequency} contributions</p>
+        <p>${esc(g.frequency)} contributions</p>
+        <p>${activePayments.length} payments in current cycle</p>
       </div>
-      <div class="group-money">${money(total,g.currency)} →</div>
+      <div class="group-money">${esc(money(total, g.currency))} →</div>
     `;
+
     el.onclick = () => openGroup(g.id);
+
     $("groupsList").append(el);
   }
+
+  $("grandTotal").textContent = money(grandTotal);
 }
+
+/* ---------------------------
+   OPEN AND DISPLAY GROUP
+---------------------------- */
 
 async function openGroup(id) {
   currentGroupId = id;
   selectedDate = today();
+
+  await initialiseGroupCycle(id);
+
   $("homeView").hidden = true;
   $("groupView").hidden = false;
+
   await renderGroup();
 }
 
 async function renderGroup() {
-  const {g, members, payments} = await groupData();
+  const { g, members, payments } = await groupData();
+
   if (!g) return;
 
-  const dayPayments = payments.filter(p => p.date === selectedDate);
+  const activeCycle = g.activeCycleId;
+
+  const activePayments = payments.filter(
+    p => p.cycleId === activeCycle
+  );
+
+  const dayPayments = activePayments.filter(
+    p => p.date === selectedDate
+  );
+
   const paidIds = new Set(dayPayments.map(p => p.memberId));
 
-  const total = payments.reduce((a,p) => a + Number(p.amount || 0), 0);
-  const paidCount = members.filter(m => paidIds.has(m.id)).length;
+  const total = activePayments.reduce(
+    (sum, p) => sum + Number(p.amount || 0), 0
+  );
+
+  const paidCount = members.filter(
+    m => paidIds.has(m.id)
+  ).length;
 
   $("groupTitle").textContent = g.name;
-  $("groupFrequency").textContent = `${g.frequency.toUpperCase()} CONTRIBUTIONS`;
-  $("groupMeta").textContent =
-    `${members.length} active members · ${money(g.defaultAmount,g.currency)} expected per member`;
 
-  $("groupTotal").textContent = money(total,g.currency);
+  $("groupFrequency").textContent =
+    `${g.frequency.toUpperCase()} CONTRIBUTIONS`;
+
+  $("groupMeta").textContent =
+    `${members.length} active members · ${money(g.defaultAmount, g.currency)} expected per member`;
+
+  $("groupTotal").textContent = money(total, g.currency);
   $("memberCount").textContent = members.length;
   $("paidCount").textContent = `${paidCount} / ${members.length}`;
+
   $("expectedTotal").textContent =
-    money(members.length * Number(g.defaultAmount || 0),g.currency);
+    money(members.length * Number(g.defaultAmount || 0), g.currency);
+
+  // Cycle information
+  const endDate = getCycleEndDate(g);
+  const remaining = getCycleRemainingDays(g);
+
+  $("cycleLabel").textContent =
+    `${formatShortDate(g.cycleStartedAt)} – ${formatShortDate(endDate)}`;
+
+  if (remaining > 0) {
+    $("cycleStatus").textContent =
+      `${remaining} day${remaining === 1 ? "" : "s"} remaining · ${cyclePeriodText(g)}`;
+  } else if (remaining === 0) {
+    $("cycleStatus").textContent =
+      "Cycle ends today · Ready to complete";
+  } else {
+    $("cycleStatus").textContent =
+      `Cycle period has ended · ${Math.abs(remaining)} day(s) overdue`;
+  }
+
+  const historyCount = Array.isArray(g.cycleHistory)
+    ? g.cycleHistory.length
+    : 0;
+
+  $("cycleHistoryCount").textContent =
+    `${historyCount} completed cycle${historyCount === 1 ? "" : "s"}`;
 
   $("periodLabel").textContent = dateLabel(selectedDate);
-  $("periodLabel").parentElement.querySelector("strong").textContent =
-    dateLabel(selectedDate);
 
   addDatePicker();
 
@@ -200,9 +502,15 @@ async function renderGroup() {
   }
 
   for (const m of members) {
-    const memberPayments = dayPayments.filter(p => p.memberId === m.id);
-    const sum = memberPayments.reduce((a,p) => a + Number(p.amount || 0), 0);
-    const paid = paidIds.has(m.id);
+    const memberPayments = dayPayments.filter(
+      p => p.memberId === m.id
+    );
+
+    const sum = memberPayments.reduce(
+      (a, p) => a + Number(p.amount || 0), 0
+    );
+
+    const paid = memberPayments.length > 0;
 
     const el = document.createElement("div");
     el.className = "member-card";
@@ -211,19 +519,23 @@ async function renderGroup() {
     el.innerHTML = `
       <div class="member-info" style="flex:1;min-width:120px">
         <strong>${esc(m.name)}</strong>
-        <span>${paid ? money(sum,g.currency) + " paid" : "Not yet paid"}</span>
+        <span>${paid ? money(sum, g.currency) + " paid" : "Not yet paid"}</span>
       </div>
+
       <label style="display:flex;align-items:center;gap:7px;margin:0;font-size:12px">
         <input type="checkbox" class="paid-check" style="width:22px;height:22px;margin:0" ${paid ? "checked" : ""}>
         Paid
       </label>
+
       <button class="secondary small edit-member">Edit</button>
+      <button class="secondary small member-history">History</button>
       <button class="danger-outline small remove-member">Remove</button>
     `;
 
     el.querySelector(".paid-check").onchange = async e => {
       if (e.target.checked) {
         const amount = Number(g.defaultAmount || 0);
+
         if (amount <= 0) {
           alert("Set the expected contribution amount in Edit group first.");
           e.target.checked = false;
@@ -231,23 +543,28 @@ async function renderGroup() {
         }
 
         await put("payments", {
-          id:uid(),
-          groupId:g.id,
-          memberId:m.id,
+          id: uid(),
+          groupId: g.id,
+          memberId: m.id,
           amount,
-          date:selectedDate,
-          periodKey:selectedDate,
-          note:"",
-          createdAt:new Date().toISOString()
+          date: selectedDate,
+          periodKey: selectedDate,
+          cycleId: g.activeCycleId,
+          note: "",
+          createdAt: new Date().toISOString()
         });
+
       } else {
-        if (!confirm(`Remove ${m.name}'s payment record for ${dateLabel(selectedDate)}?`)) {
+        if (!confirm(
+          `Remove ${m.name}'s payment record for ${dateLabel(selectedDate)}?`
+        )) {
           e.target.checked = true;
           return;
         }
 
+        // Only delete payments from the selected day in the active cycle.
         for (const p of memberPayments) {
-          await del("payments",p.id);
+          await del("payments", p.id);
         }
       }
 
@@ -256,20 +573,39 @@ async function renderGroup() {
     };
 
     el.querySelector(".edit-member").onclick = async () => {
-      const name = prompt("Edit member name:",m.name);
+      const name = prompt("Edit member name:", m.name);
+
       if (name === null) return;
+
       if (!name.trim()) {
         alert("Member name cannot be empty.");
         return;
       }
-      await put("members",{...m,name:name.trim()});
+
+      await put("members", {
+        ...m,
+        name: name.trim()
+      });
+
       await renderGroup();
     };
 
+    el.querySelector(".member-history").onclick = () => {
+      showHistory(m);
+    };
+
     el.querySelector(".remove-member").onclick = async () => {
-      if (!confirm(`Remove ${m.name} from the active member list? Their old payment history will be preserved.`)) return;
-      await put("members",{...m,archived:true});
+      if (!confirm(
+        `Remove ${m.name} from the active member list? Their payment history will be preserved.`
+      )) return;
+
+      await put("members", {
+        ...m,
+        archived: true
+      });
+
       await renderGroup();
+      await renderHome();
     };
 
     $("contributionList").append(el);
@@ -280,125 +616,217 @@ async function renderGroup() {
   $("memberTotals").previousElementSibling.hidden = true;
 }
 
+/* ---------------------------
+   GROUP CREATION AND EDITING
+---------------------------- */
+
 function showGroupDialog(g = null) {
   editingGroupId = g?.id || null;
-  $("groupDialogTitle").textContent = g ? "Edit group" : "Create a group";
+
+  $("groupDialogTitle").textContent =
+    g ? "Edit group" : "Create a group";
+
   $("groupName").value = g?.name || "";
   $("frequency").value = g?.frequency || "daily";
   $("defaultAmount").value = g?.defaultAmount ?? "";
   $("currency").value = g?.currency || "UGX";
+
+  $("cyclePeriod").value = g?.cyclePeriod || "weekly";
+  $("customCycleDays").value = g?.customCycleDays || 7;
+
+  $("customCycleDaysWrap").hidden =
+    $("cyclePeriod").value !== "custom";
+
   $("groupDialog").showModal();
 }
 
 $("newGroupBtn").onclick = () => showGroupDialog();
 
 $("editGroupBtn").onclick = async () => {
-  const {g} = await groupData();
+  const { g } = await groupData();
   showGroupDialog(g);
+};
+
+$("cyclePeriod").onchange = () => {
+  $("customCycleDaysWrap").hidden =
+    $("cyclePeriod").value !== "custom";
 };
 
 $("groupForm").onsubmit = async e => {
   e.preventDefault();
+
   const name = $("groupName").value.trim();
   const amount = Number($("defaultAmount").value);
+
   if (!name || !Number.isFinite(amount) || amount < 0) return;
 
+  const cyclePeriod = $("cyclePeriod").value;
+  const customCycleDays = Number($("customCycleDays").value);
+
+  if (
+    cyclePeriod === "custom" &&
+    (!Number.isInteger(customCycleDays) ||
+      customCycleDays < 1 ||
+      customCycleDays > 365)
+  ) {
+    alert("Enter a cycle length between 1 and 365 days.");
+    return;
+  }
+
   let old;
-  if (editingGroupId)
-    old = (await all("groups")).find(g => g.id === editingGroupId);
+
+  if (editingGroupId) {
+    old = (await all("groups")).find(
+      g => g.id === editingGroupId
+    );
+  }
 
   const g = {
     ...(old || {}),
-    id:editingGroupId || uid(),
+    id: editingGroupId || uid(),
     name,
-    frequency:$("frequency").value,
-    defaultAmount:amount,
-    currency:$("currency").value,
-    createdAt:old?.createdAt || new Date().toISOString()
+    frequency: $("frequency").value,
+    defaultAmount: amount,
+    currency: $("currency").value,
+    cyclePeriod,
+    customCycleDays:
+      cyclePeriod === "custom" ? customCycleDays : 7,
+    createdAt: old?.createdAt || new Date().toISOString()
   };
 
-  await put("groups",g);
+  ensureActiveCycle(g);
+
+  await put("groups", g);
+
   $("groupDialog").close();
-  if (currentGroupId) await renderGroup();
+
+  if (currentGroupId) {
+    await renderGroup();
+  }
+
   await renderHome();
 };
 
-$("addMemberBtn").onclick = () => $("memberDialog").showModal();
+/* ---------------------------
+   MEMBERS
+---------------------------- */
+
+$("addMemberBtn").onclick = () => {
+  $("memberName").value = "";
+  $("memberDialog").showModal();
+};
 
 $("memberForm").onsubmit = async e => {
   e.preventDefault();
+
   const name = $("memberName").value.trim();
+
   if (!name) return;
 
-  await put("members",{
-    id:uid(),
-    groupId:currentGroupId,
+  await put("members", {
+    id: uid(),
+    groupId: currentGroupId,
     name,
-    createdAt:new Date().toISOString()
+    createdAt: new Date().toISOString()
   });
 
   $("memberName").value = "";
   $("memberDialog").close();
+
   await renderGroup();
+  await renderHome();
 };
 
+/* ---------------------------
+   PAYMENT RECORDING
+---------------------------- */
+
 async function showPayment(m) {
-  const {g} = await groupData();
+  const { g } = await groupData();
+
   paymentMemberId = m.id;
-  $("paymentTitle").textContent = `Payment from ${m.name}`;
-  $("paymentPeriod").textContent = dateLabel(selectedDate);
+
+  $("paymentTitle").textContent =
+    `Payment from ${m.name}`;
+
+  $("paymentPeriod").textContent =
+    dateLabel(selectedDate);
+
   $("paymentAmount").value = g.defaultAmount;
   $("paymentDate").value = selectedDate;
   $("paymentNote").value = "";
+
   $("paymentDialog").showModal();
 }
 
 $("paymentForm").onsubmit = async e => {
   e.preventDefault();
-  const {g} = await groupData();
+
+  const { g } = await groupData();
+
   const amount = Number($("paymentAmount").value);
   const date = $("paymentDate").value;
 
   if (!Number.isFinite(amount) || amount <= 0 || !date) return;
 
-  await put("payments",{
-    id:uid(),
-    groupId:g.id,
-    memberId:paymentMemberId,
+  await put("payments", {
+    id: uid(),
+    groupId: g.id,
+    memberId: paymentMemberId,
     amount,
     date,
-    periodKey:date,
-    note:$("paymentNote").value.trim(),
-    createdAt:new Date().toISOString()
+    periodKey: date,
+    cycleId: g.activeCycleId,
+    note: $("paymentNote").value.trim(),
+    createdAt: new Date().toISOString()
   });
 
   $("paymentDialog").close();
+
   selectedDate = date;
+
   await renderGroup();
   await renderHome();
 };
 
+/* ---------------------------
+   MEMBER PAYMENT HISTORY
+---------------------------- */
+
 async function showHistory(m) {
-  const {g,payments} = await groupData();
+  const { g, payments } = await groupData();
+
   const list = payments
     .filter(p => p.memberId === m.id)
-    .sort((a,b) => b.date.localeCompare(a.date));
+    .sort((a, b) => b.date.localeCompare(a.date));
 
-  $("historyTitle").textContent = m.name + " – payment history";
+  $("historyTitle").textContent =
+    m.name + " – payment history";
+
   $("historyContent").innerHTML = list.length
     ? list.map(p => `
-      <p>
-        <strong>${esc(p.date)}</strong> · ${money(p.amount,g.currency)}
-        ${p.note ? "<br><span class='muted'>" + esc(p.note) + "</span>" : ""}
-        <button data-del="${esc(p.id)}" class="danger-outline small">Delete</button>
-      </p>
-    `).join("")
+        <div class="cycle-history-item">
+          <strong>${esc(formatShortDate(p.date))}</strong>
+          <p>${esc(money(p.amount, g.currency))}</p>
+          ${p.note
+            ? `<p>${esc(p.note)}</p>`
+            : ""}
+          <p>${p.cycleId === g.activeCycleId
+            ? "Current cycle"
+            : "Previous cycle"}</p>
+          <button data-del="${esc(p.id)}" class="danger-outline small">
+            Delete payment
+          </button>
+        </div>
+      `).join("")
     : "No payments recorded yet.";
 
   for (const b of $("historyContent").querySelectorAll("[data-del]")) {
     b.onclick = async () => {
-      if (!confirm("Delete this payment record?")) return;
-      await del("payments",b.dataset.del);
+      if (!confirm("Delete this payment record permanently?")) return;
+
+      await del("payments", b.dataset.del);
+
       await showHistory(m);
       await renderGroup();
       await renderHome();
@@ -408,101 +836,187 @@ async function showHistory(m) {
   $("historyDialog").showModal();
 }
 
+/* ---------------------------
+   NAVIGATION
+---------------------------- */
+
 $("backBtn").onclick = () => {
   $("groupView").hidden = true;
   $("homeView").hidden = false;
   currentGroupId = null;
+
   renderHome();
 };
 
 $("prevPeriod").onclick = () => shiftDate(-1);
 $("nextPeriod").onclick = () => shiftDate(1);
 
-$("deleteGroupBtn").onclick = async () => {
-  if (!confirm("Delete this group and all its members and payments? Export a backup first if needed.")) return;
+$("completeCycleBtn").onclick = completeCycle;
+$("cycleHistoryBtn").onclick = showCycleHistory;
 
-  const [members,payments] = await Promise.all([
-    all("members"),all("payments")
+/* ---------------------------
+   DELETE GROUP
+---------------------------- */
+
+$("deleteGroupBtn").onclick = async () => {
+  if (!confirm(
+    "Delete this group and all its members and payments? Export a backup first if needed."
+  )) return;
+
+  const [members, payments] = await Promise.all([
+    all("members"),
+    all("payments")
   ]);
 
-  for (const m of members.filter(x => x.groupId === currentGroupId))
-    await del("members",m.id);
+  for (const m of members.filter(
+    x => x.groupId === currentGroupId
+  )) {
+    await del("members", m.id);
+  }
 
-  for (const p of payments.filter(x => x.groupId === currentGroupId))
-    await del("payments",p.id);
+  for (const p of payments.filter(
+    x => x.groupId === currentGroupId
+  )) {
+    await del("payments", p.id);
+  }
 
-  await del("groups",currentGroupId);
+  await del("groups", currentGroupId);
+
   currentGroupId = null;
+
   $("groupView").hidden = true;
   $("homeView").hidden = false;
+
   await renderHome();
 };
 
+/* ---------------------------
+   BACKUP AND RESTORE
+---------------------------- */
+
 async function exportData(groupOnly = false) {
-  const [groups,members,payments] = await Promise.all([
-    all("groups"),all("members"),all("payments")
+  const [groups, members, payments] = await Promise.all([
+    all("groups"),
+    all("members"),
+    all("payments")
   ]);
 
   const id = currentGroupId;
+
   const data = {
-    app:"GroupSave",
-    version:1,
-    exportedAt:new Date().toISOString(),
-    groups:groupOnly ? groups.filter(g => g.id === id) : groups,
-    members:groupOnly ? members.filter(m => m.groupId === id) : members,
-    payments:groupOnly ? payments.filter(p => p.groupId === id) : payments
+    app: "GroupSave",
+    version: 2,
+    exportedAt: new Date().toISOString(),
+    groups: groupOnly
+      ? groups.filter(g => g.id === id)
+      : groups,
+    members: groupOnly
+      ? members.filter(m => m.groupId === id)
+      : members,
+    payments: groupOnly
+      ? payments.filter(p => p.groupId === id)
+      : payments
   };
 
-  const blob = new Blob([JSON.stringify(data,null,2)],{type:"application/json"});
+  const blob = new Blob(
+    [JSON.stringify(data, null, 2)],
+    { type: "application/json" }
+  );
+
   const a = document.createElement("a");
+
   a.href = URL.createObjectURL(blob);
   a.download = `groupsave-backup-${today()}.json`;
+
   a.click();
+
   URL.revokeObjectURL(a.href);
 }
 
 $("backupBtn").onclick = () => exportData(false);
 $("groupExportBtn").onclick = () => exportData(true);
+
 $("restoreBtn").onclick = () => $("restoreFile").click();
 
 $("restoreFile").onchange = async e => {
   const f = e.target.files[0];
+
   if (!f) return;
 
   try {
     const d = JSON.parse(await f.text());
-    if (d.app !== "GroupSave" ||
-        !Array.isArray(d.groups) ||
-        !Array.isArray(d.members) ||
-        !Array.isArray(d.payments))
+
+    if (
+      d.app !== "GroupSave" ||
+      !Array.isArray(d.groups) ||
+      !Array.isArray(d.members) ||
+      !Array.isArray(d.payments)
+    ) {
       throw Error("Invalid backup");
+    }
 
-    if (!confirm("Import backup? Existing records with matching IDs will be replaced.")) return;
+    if (!confirm(
+      "Import backup? Existing records with matching IDs will be replaced."
+    )) return;
 
-    for (const x of d.groups) await put("groups",x);
-    for (const x of d.members) await put("members",x);
-    for (const x of d.payments) await put("payments",x);
+    for (const x of d.groups) {
+      ensureActiveCycle(x);
+      await put("groups", x);
+    }
+
+    for (const x of d.members) {
+      await put("members", x);
+    }
+
+    for (const x of d.payments) {
+      await put("payments", x);
+    }
 
     await renderHome();
-    alert("Backup restored.");
-  } catch(err) {
+
+    if (currentGroupId) {
+      await initialiseGroupCycle(currentGroupId);
+      await renderGroup();
+    }
+
+    alert("Backup restored successfully.");
+
+  } catch (err) {
     alert("Could not restore: " + err.message);
   }
 
   e.target.value = "";
 };
 
+/* ---------------------------
+   DIALOG BUTTONS
+---------------------------- */
+
 document.querySelectorAll("[data-close]").forEach(b => {
-  b.onclick = () => b.closest("dialog").close();
+  b.onclick = () => {
+    b.closest("dialog").close();
+  };
 });
+
+/* ---------------------------
+   START APPLICATION
+---------------------------- */
 
 (async () => {
   try {
     db = await openDB();
+
     await renderHome();
-    if ("serviceWorker" in navigator)
-      navigator.serviceWorker.register("./sw.js").catch(() => {});
-  } catch(e) {
-    alert("Local storage could not be opened. Please use a recent browser.");
+
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker
+        .register("./sw.js")
+        .catch(() => {});
+    }
+
+  } catch (e) {
+    alert(
+      "Local storage could not be opened. Please use a recent browser."
+    );
   }
 })();
